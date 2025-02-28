@@ -21,16 +21,16 @@ import (
 	"io/ioutil"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
 	"github.com/shyamjvs/kube-stress/pkg/client"
 	"github.com/shyamjvs/kube-stress/pkg/util"
@@ -44,6 +44,9 @@ type ListConfig struct {
 	qps               float32
 	totalDuration     time.Duration
 	csvOutputFilepath string
+
+	uri     string
+	paramKV []string
 }
 
 var (
@@ -74,12 +77,14 @@ func init() {
 	listCmd.Flags().IntVar(&listConfig.pageSize, "page-size", 0, "Number of objects to list in a single page, i.e `limit` param (0 means no pagination)")
 	listCmd.Flags().IntVar(&listConfig.numClients, "num-clients", 10, "Number of clients to use for spreading the list calls")
 	listCmd.Flags().Float32Var(&listConfig.qps, "qps", 2.0, "QPS to generate for the list calls")
-	listCmd.Flags().DurationVar(&listConfig.totalDuration, "total-duration", 5*time.Minute, "Total duration for which to run this command")
+	listCmd.Flags().DurationVar(&listConfig.totalDuration, "total-duration", 24*time.Hour, "Total duration for which to run this command")
 	listCmd.Flags().StringVar(&listConfig.csvOutputFilepath, "csv-output-filepath", "", "Path to the output CSV file where latency values will be written")
+	listCmd.Flags().StringVar(&listConfig.uri, "uri", "", "Request URI with query parameters included")
+	listCmd.Flags().StringSliceVar(&listConfig.paramKV, "query-param", []string{"resourceVersion=0"}, "Request URI with query parameters included")
 }
 
 func listCommand() error {
-	clients := client.CreateKubeClients(client.GetKubeConfig(kubeconfig), listConfig.numClients)
+	clients := client.CreateKubeClients(config.GetConfigOrDie(), listConfig.numClients)
 
 	// Setup signal handling for the process.
 	sigs := make(chan os.Signal, 1)
@@ -107,11 +112,20 @@ func listCommand() error {
 		listConfig.numClients,
 		listConfig.qps,
 		listConfig.totalDuration)
-	listObjects(ctx, clients)
+
+	params := map[string]string{}
+	for _, kv := range listConfig.paramKV {
+		strs := strings.SplitN(kv, "=", 2)
+		if len(strs) != 2 {
+			return fmt.Errorf("unexpected format of query-param input: %v", listConfig.paramKV)
+		}
+		params[strs[0]] = strs[1]
+	}
+	listObjects(ctx, clients, listConfig.uri, params)
 	return nil
 }
 
-func listObjects(ctx context.Context, clients []*kubernetes.Clientset) {
+func listObjects(ctx context.Context, clients []*kubernetes.Clientset, uri string, parameters map[string]string) {
 	start := time.Now()
 	ticker := time.NewTicker(time.Duration(1000000000.0/listConfig.qps) * time.Nanosecond)
 	defer ticker.Stop()
@@ -135,7 +149,7 @@ func listObjects(ctx context.Context, clients []*kubernetes.Clientset) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if err := listOnce(ctx, client, &totalCount, &failedCount); err != nil {
+				if err := listOnce(ctx, client, uri, parameters, &totalCount, &failedCount); err != nil {
 					klog.Errorf("Error seen with list call: %v", err)
 				}
 			}()
@@ -146,17 +160,17 @@ func listObjects(ctx context.Context, clients []*kubernetes.Clientset) {
 	klog.V(1).Infof("Finished listing objects for a duration of %v", listConfig.totalDuration)
 }
 
-func listOnce(ctx context.Context, client *kubernetes.Clientset, totalCount, failedCount *atomic.Uint64) error {
+func listOnce(ctx context.Context, client *kubernetes.Clientset, uri string, parameters map[string]string, totalCount, failedCount *atomic.Uint64) error {
 	requestCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	totalCount.Add(1)
 
 	start := time.Now()
-	rc, err := client.CoreV1().RESTClient().Get().
-		Namespace(listConfig.namespace).
-		Resource(listConfig.objectType).
-		VersionedParams(&metav1.ListOptions{Limit: int64(listConfig.pageSize)}, scheme.ParameterCodec).
-		Stream(requestCtx)
+	req := client.RESTClient().Get().RequestURI(uri)
+	for key, val := range parameters {
+		req = req.Param(key, val)
+	}
+	rc, err := req.Stream(requestCtx)
 	if rc != nil {
 		// Drain response.body to enable TCP connection reuse.
 		// Ref: https://github.com/google/go-github/pull/317)
